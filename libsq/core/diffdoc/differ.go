@@ -131,12 +131,18 @@ func Execute(ctx context.Context, w io.Writer, concurrency int, differs []*Diffe
 
 	var n int64
 	n, err = io.Copy(w, contextio.NewReader(ctx, io.MultiReader(rdrs...)))
-	if errz.IsErrContext(err) {
-		// When a differ fails, it cancels ctx, and a peer differ that observes
-		// the cancellation can seal the context error into its doc. If that doc
-		// is read first, err is the context error: report the cause instead.
-		if cause := context.Cause(ctx); cause != nil {
-			err = cause
+	if err != nil {
+		// When a differ fails, it cancels ctx with its own tagged error, and a
+		// peer differ that observes the cancellation can seal a context error
+		// or a driver-specific interrupt error (such as DuckDB's "INTERRUPT
+		// Error: Interrupted!") into its doc. If that doc is read first,
+		// report the canceling differ's error instead.
+		if dc, ok := context.Cause(ctx).(*differError); ok && dc.owner == owner { //nolint:errorlint // The cause itself, not one it wraps.
+			err = dc.err
+		} else if errz.IsErrContext(err) {
+			if cause := context.Cause(ctx); cause != nil {
+				err = cause
+			}
 		}
 	}
 

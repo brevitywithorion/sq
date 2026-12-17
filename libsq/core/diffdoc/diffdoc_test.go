@@ -542,3 +542,28 @@ func TestExecute_NestedReportsOwnDiffersOnly(t *testing.T) {
 	require.ErrorIs(t, err, wantErr)
 	require.NoError(t, <-innerErrCh, "the inner Execute's output was complete before its parent was canceled")
 }
+
+// TestExecute_NonContextInterruptReportsCause verifies that when a failing
+// differ cancels ctx and an earlier peer differ seals a non-context interrupt
+// error (such as DuckDB's "INTERRUPT Error: Interrupted!") into its doc,
+// Execute reports the failing differ's error rather than the peer's interrupt.
+// See #1759.
+func TestExecute_NonContextInterruptReportsCause(t *testing.T) {
+	wantErr := errz.New("table metadata wasn't found")
+	interruptErr := errz.New("INTERRUPT Error: Interrupted!")
+
+	firstDoc := diffdoc.NewUnifiedDoc(diffdoc.Title("FIRST\n"))
+	secondDoc := diffdoc.NewUnifiedDoc(diffdoc.Title("SECOND\n"))
+
+	first := diffdoc.NewDiffer(firstDoc, func(ctx context.Context, _ func(error)) {
+		<-ctx.Done()
+		firstDoc.Seal(interruptErr)
+	})
+	second := diffdoc.NewDiffer(secondDoc, func(_ context.Context, cancelFn func(error)) {
+		cancelFn(wantErr)
+		secondDoc.Seal(wantErr)
+	})
+
+	_, err := diffdoc.Execute(context.Background(), io.Discard, 2, []*diffdoc.Differ{first, second})
+	require.Same(t, wantErr, err)
+}
