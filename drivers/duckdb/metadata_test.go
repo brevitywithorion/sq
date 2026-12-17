@@ -1023,3 +1023,99 @@ func TestMetadata_MaxOpenOne(t *testing.T) {
 	require.True(t, srcTbl.Column("id").PrimaryKey)
 	require.False(t, srcTbl.Column("name").PrimaryKey)
 }
+
+// TestMetadata_AttachedDatabase verifies that metadata queries limit
+// themselves to the source's database and temp, ignoring attached databases,
+// and resolve temp objects ahead of persistent ones. See #1767.
+func TestMetadata_AttachedDatabase(t *testing.T) {
+	t.Parallel()
+
+	th := testh.New(t)
+	src := &source.Source{
+		Handle:   "@attached_db_duck",
+		Type:     drivertype.DuckDB,
+		Location: "duckdb://:memory:",
+		Options: options.Options{
+			driver.OptConnMaxOpen.Key(): 1,
+		},
+	}
+	th.Add(src)
+	grip := th.Open(src)
+	db, err := grip.DB(th.Context)
+	require.NoError(t, err)
+
+	// Local table t (PK on id) and persistent view shadowed.
+	_, err = db.ExecContext(th.Context, `CREATE TABLE t (id INTEGER PRIMARY KEY, name VARCHAR)`)
+	require.NoError(t, err)
+	_, err = db.ExecContext(th.Context, `INSERT INTO t VALUES (1, 'local')`)
+	require.NoError(t, err)
+	_, err = db.ExecContext(th.Context, `CREATE VIEW shadowed AS SELECT 1 AS a`)
+	require.NoError(t, err)
+
+	// Temp view and temp table shadowing the persistent view.
+	_, err = db.ExecContext(th.Context, `CREATE TEMP VIEW tv AS SELECT 1 AS n`)
+	require.NoError(t, err)
+	_, err = db.ExecContext(th.Context, `CREATE TEMP TABLE shadowed (b INTEGER)`)
+	require.NoError(t, err)
+	_, err = db.ExecContext(th.Context, `INSERT INTO temp.main.shadowed VALUES (42)`)
+	require.NoError(t, err)
+
+	// Attached database with overlapping table t (different columns & PK) and
+	// an attached-only table.
+	_, err = db.ExecContext(th.Context, `ATTACH ':memory:' AS other`)
+	require.NoError(t, err)
+	_, err = db.ExecContext(th.Context, `CREATE TABLE other.main.t (other_id INTEGER, name VARCHAR PRIMARY KEY)`)
+	require.NoError(t, err)
+	_, err = db.ExecContext(th.Context, `CREATE TABLE other.main.only_in_other (x INTEGER)`)
+	require.NoError(t, err)
+
+	colNames := func(tbl *metadata.Table) []string {
+		names := make([]string, len(tbl.Columns))
+		for i, c := range tbl.Columns {
+			names[i] = c.Name
+		}
+		return names
+	}
+
+	// 1. Columns and primary key for t must come only from the local database.
+	tblMeta, err := grip.TableMetadata(th.Context, "t")
+	require.NoError(t, err)
+	require.Equal(t, []string{"id", "name"}, colNames(tblMeta))
+	require.True(t, tblMeta.Column("id").PrimaryKey)
+	require.False(t, tblMeta.Column("name").PrimaryKey)
+
+	// 2. Table listing must exclude attached-only tables.
+	drvr := grip.SQLDriver()
+	names, err := drvr.ListTableNames(th.Context, db, "main", true, true)
+	require.NoError(t, err)
+	require.NotContains(t, names, "only_in_other")
+	require.Contains(t, names, "t")
+
+	// 3. Whole-source metadata must not duplicate t or include only_in_other.
+	srcMeta, err := grip.SourceMetadata(th.Context, false)
+	require.NoError(t, err)
+	var tCount int
+	for _, tbl := range srcMeta.Tables {
+		require.NotEqual(t, "only_in_other", tbl.Name)
+		if tbl.Name == "t" {
+			tCount++
+			require.Equal(t, []string{"id", "name"}, colNames(tbl))
+			require.True(t, tbl.Column("id").PrimaryKey)
+			require.False(t, tbl.Column("name").PrimaryKey)
+		}
+	}
+	require.Equal(t, 1, tCount)
+
+	// 4. Temp view definition must be populated.
+	tvMeta, err := grip.TableMetadata(th.Context, "tv")
+	require.NoError(t, err)
+	require.Equal(t, sqlz.TableTypeView, tvMeta.TableType)
+	require.Contains(t, tvMeta.ViewDefinition, "SELECT 1")
+
+	// 5. Temp table shadowing a persistent view must resolve as the temp table.
+	shMeta, err := grip.TableMetadata(th.Context, "shadowed")
+	require.NoError(t, err)
+	require.Equal(t, sqlz.TableTypeTable, shMeta.TableType)
+	require.Equal(t, []string{"b"}, colNames(shMeta))
+	require.Equal(t, int64(1), shMeta.RowCount)
+}
